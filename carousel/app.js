@@ -20,6 +20,7 @@ const state = {
   autoSlides: true,
   seamless: true,
   keepOrder: false,
+  fitWhole: true,
   radius: 0,
   seed: (Math.random() * 2 ** 32) >>> 0,
   mosaic: { gap: 16, margin: 32, bg: '#0b1230' },
@@ -211,12 +212,66 @@ function placeNode(node, r, out, gap, d, cuts) {
   }
 }
 
+// Whole-photo mode: every tile takes its photo's exact shape, so nothing is cropped.
+// Each node's width is linear in its height (w = A*h + B): side by side the widths add,
+// stacked the heights add. Solving that bottom-up fixes every tile once the root size is known.
+// `cv`/`ch` count the side-by-side / stacked cuts reachable from a node without changing
+// direction; spare space is shared out across those gaps so the block reaches the edges.
+function solveNode(node, slots, gap) {
+  if ('leaf' in node) { node.A = photoById(slots[node.leaf].pid).ar; node.B = 0; node.cv = node.ch = 0; return; }
+  const { a, b } = node;
+  solveNode(a, slots, gap);
+  solveNode(b, slots, gap);
+  if (node.dir === 'v') {
+    node.A = a.A + b.A;
+    node.B = a.B + b.B + gap;
+    node.cv = 1 + a.cv + b.cv; node.ch = 0;
+  } else {
+    node.A = 1 / (1 / a.A + 1 / b.A);
+    node.B = node.A * (a.B / a.A + b.B / b.A - gap);
+    node.ch = 1 + a.ch + b.ch; node.cv = 0;
+  }
+}
+
+// ex / ey: extra gap added to each side-by-side / stacked cut on the outer spine.
+function placeExact(node, r, out, gap, ex = 0, ey = 0) {
+  if ('leaf' in node) { out[node.leaf] = r; return; }
+  const { a, b } = node;
+  if (node.dir === 'v') {
+    const wa = a.A * r.h + a.B + a.cv * ex;
+    placeExact(a, { x: r.x, y: r.y, w: wa, h: r.h }, out, gap, ex, 0);
+    placeExact(b, { x: r.x + wa + gap + ex, y: r.y, w: r.w - wa - gap - ex, h: r.h }, out, gap, ex, 0);
+  } else {
+    const ha = (r.w - a.B) / a.A + a.ch * ey;
+    placeExact(a, { x: r.x, y: r.y, w: r.w, h: ha }, out, gap, 0, ey);
+    placeExact(b, { x: r.x, y: r.y + ha + gap + ey, w: r.w, h: r.h - ha - gap - ey }, out, gap, 0, ey);
+  }
+}
+
+// Largest exact-fit block for the free area. Leftover space widens the outer gaps
+// (up to a limit, so gutters don't turn into holes) and whatever remains is centred.
+function fitExact(node, avail, slots, gap, out, d) {
+  solveNode(node, slots, gap);
+  let h = avail.h, w = node.A * h + node.B;
+  if (w > avail.w) { w = avail.w; h = (w - node.B) / node.A; }
+  const cap = Math.max(gap * 3, d.SW * 0.05);
+  const ex = node.cv ? Math.min((avail.w - w) / node.cv, cap) : 0;
+  const ey = node.ch ? Math.min((avail.h - h) / node.ch, cap) : 0;
+  w += node.cv * ex; h += node.ch * ey;
+  placeExact(node, { x: avail.x + (avail.w - w) / 2, y: avail.y + (avail.h - h) / 2, w, h }, out, gap, ex, ey);
+}
+
 function tileRects(d, cuts) {
   const L = state.layout;
   if (!L) return [];
   const out = new Array(L.slots.length);
   const { gap, margin } = spacing();
-  for (const t of L.trees) if (t.node) placeNode(t.node, shrink(t.root, margin), out, gap, d, cuts);
+  for (const t of L.trees) {
+    if (!t.node) continue;
+    const avail = shrink(t.root, margin);
+    if (state.fitWhole) fitExact(t.node, avail, L.slots, gap, out, d);
+    else placeNode(t.node, avail, out, gap, d, cuts);
+  }
   return out;
 }
 
@@ -230,6 +285,13 @@ function scoreLayout(rects, slots, d) {
   const crossed = new Array(N).fill(false);
   const sizes = [];
   let s = 0;
+  if (state.fitWhole) {
+    // Exact shapes never crop, so the cost is background left empty.
+    const m = spacing().margin;
+    const used = sum(rects.map((r) => Math.max(0, r.w) * Math.max(0, r.h)));
+    s += (1 - used / ((d.W - 2 * m) * (d.H - 2 * m))) * 14;
+    if (rects.some((r) => r.w <= 0 || r.h <= 0)) return Infinity;
+  }
   rects.forEach((r, i) => {
     const p = photoById(slots[i].pid);
     const ar = r.w / r.h;
@@ -261,7 +323,8 @@ function genLayout(d) {
   const counts = chunkSizes(ids.length, roots.length);
   const { margin } = spacing();
   let best = null;
-  for (let c = 0; c < 400; c++) {
+  const tries = state.fitWhole ? 1200 : 400;
+  for (let c = 0; c < tries; c++) {
     const order = state.keepOrder ? ids : shuffled(ids, rng);
     const slots = order.map((pid) => ({ pid }));
     let idx = 0;
@@ -766,6 +829,7 @@ editor.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 function syncSelection() {
+  $('#sizeTools').hidden = state.fitWhole; // exact shapes leave no room to resize one photo alone
   $('#selbar').hidden = state.selected < 0;
   editor.classList.toggle('locked', state.selected >= 0);
   if (state.selected < 0) $('#tools').hidden = true;
@@ -777,8 +841,8 @@ $('#tools').addEventListener('click', (e) => {
   const i = state.selected;
   const p = photoById(state.layout.slots[i].pid);
   switch (b.dataset.act) {
-    case 'bigger': resizeSlot(i, 1.15); break;
-    case 'smaller': resizeSlot(i, 1 / 1.15); break;
+    case 'bigger': if (!state.fitWhole) resizeSlot(i, 1.15); break;
+    case 'smaller': if (!state.fitWhole) resizeSlot(i, 1 / 1.15); break;
     case 'zoomIn': setZoom(p, p.zoom * 1.2); break;
     case 'zoomOut': setZoom(p, p.zoom / 1.2); break;
     case 'remove': removePhoto(p.id); return;
@@ -851,6 +915,9 @@ function syncUI() {
   $('#slides').value = state.slides;
   $('#slidesOut').textContent = state.autoSlides ? `${state.slides} (auto)` : state.slides;
   $$('[data-show]').forEach((el) => { el.hidden = el.dataset.show !== state.style; });
+  $('#editorHint').textContent = state.fitWhole
+    ? 'Tap a photo to edit it, tap two to swap. Untick "Show whole photos" to resize photos freely.'
+    : 'Tap a photo to edit it, tap two to swap. Drag the gaps between photos to resize.';
   syncSelection();
 
   const n = state.photos.length;
