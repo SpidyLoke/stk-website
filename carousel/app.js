@@ -5,9 +5,10 @@
 
 const FORMATS = { '4:5': [1080, 1350], '3:4': [1080, 1440], '1:1': [1080, 1080] };
 const FULL_EDGE = 2048;   // export source, kept as a JPEG blob to save memory
-const SMALL_EDGE = 900;   // preview source, kept as a canvas
+const SMALL_EDGE = 1280;  // preview source, kept as a canvas; big enough for a sharp full-width phone preview
 const THUMB_EDGE = 220;
-const PREVIEW_H = 560;    // editor canvas height in pixels
+const PREVIEW_H = 560;    // minimum editor canvas height in pixels
+const MAX_CANVAS_PIXELS = 12e6; // stays under iOS Safari's per-canvas size limit
 const MAX_SLIDES = 20;    // Instagram carousel limit
 const FEATURE_WEIGHT = 2.6;
 const MAX_ZOOM = 4;
@@ -556,8 +557,13 @@ function render() {
 function doRender() {
   raf = 0;
   const d = dims();
-  const ps = PREVIEW_H / d.H;
-  const cw = Math.round(d.W * ps), ch = PREVIEW_H;
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  // Size the canvas to the screen pixels it covers (retina phones need 2-3x), so it isn't stretched.
+  const cssH = editor.clientHeight || PREVIEW_H;
+  let ch = clamp(Math.round(cssH * dpr), PREVIEW_H, d.H);
+  if ((d.W / d.H) * ch * ch > MAX_CANVAS_PIXELS) ch = Math.floor(Math.sqrt((MAX_CANVAS_PIXELS * d.H) / d.W));
+  const ps = ch / d.H;
+  const cw = Math.round(d.W * ps);
   if (editor.width !== cw || editor.height !== ch) { editor.width = cw; editor.height = ch; }
   ectx.setTransform(1, 0, 0, 1, 0, 0);
   ectx.clearRect(0, 0, cw, ch);
@@ -568,62 +574,75 @@ function doRender() {
     ectx.fillStyle = '#10141c';
     ectx.fillRect(0, 0, d.W, d.H);
   }
+  if (!drag && !pinch) renderPhone(d, dpr); // skipped mid-drag to keep dragging smooth
 
-  // Phone preview gets a clean copy before the editor overlays go on.
-  phoneCanvases.forEach((c, i) => {
-    const sw = Math.round(d.SW * ps);
-    if (c.width !== sw || c.height !== ch) { c.width = sw; c.height = ch; }
-    const x = c.getContext('2d');
-    x.clearRect(0, 0, sw, ch);
-    x.drawImage(editor, Math.round(i * d.SW * ps), 0, sw, ch, 0, 0, sw, ch);
-  });
-
-  drawOverlays(d, ps);
+  drawOverlays(d, ps, ch / cssH);
   positionTools(d);
 }
 
-function drawOverlays(d, ps) {
+// Phone preview slides are drawn on their own at screen resolution. Only the slide on show
+// and its neighbours get full size; the rest stay small to keep memory down on phones.
+let phoneShown = -1;
+function renderPhone(d, dpr) {
+  if (!phoneCanvases.length) return;
+  const full = Math.min(d.SW, Math.round((phoneCanvases[0].clientWidth || 360) * dpr));
+  phoneShown = currentPhoneSlide();
+  phoneCanvases.forEach((c, i) => {
+    const w = Math.abs(i - phoneShown) <= 1 ? full : Math.round(full / 4);
+    const h = Math.round((w * d.SH) / d.SW);
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const x = c.getContext('2d');
+    x.setTransform(1, 0, 0, 1, 0, 0);
+    x.clearRect(0, 0, w, h);
+    if (state.layout) drawScene(x, w / d.SW, i * d.SW, d.SW, null);
+    else { x.fillStyle = '#10141c'; x.fillRect(0, 0, w, h); }
+  });
+}
+
+// `u` is canvas pixels per CSS pixel, so labels and lines keep the same on-screen size.
+function drawOverlays(d, ps, u) {
   ectx.setTransform(1, 0, 0, 1, 0, 0);
   ectx.save();
-  ectx.setLineDash([10, 8]);
-  ectx.lineWidth = 2;
+  ectx.setLineDash([10 * u, 8 * u]);
+  ectx.lineWidth = 1.5 * u;
   ectx.strokeStyle = 'rgba(255,255,255,0.75)';
   for (let k = 1; k < d.N; k++) {
-    const x = Math.round(k * d.SW * ps) + 0.5;
-    ectx.beginPath(); ectx.moveTo(x, 0); ectx.lineTo(x, PREVIEW_H); ectx.stroke();
+    const x = Math.round(k * d.SW * ps);
+    ectx.beginPath(); ectx.moveTo(x, 0); ectx.lineTo(x, editor.height); ectx.stroke();
   }
   ectx.restore();
-  ectx.font = '600 14px Inter, system-ui, sans-serif';
+  ectx.font = `600 ${11 * u}px Inter, system-ui, sans-serif`;
   ectx.textBaseline = 'middle';
   for (let k = 0; k < d.N; k++) {
-    const x = k * d.SW * ps + 10;
+    const x = k * d.SW * ps + 8 * u;
     const label = String(k + 1);
-    const w = Math.max(24, ectx.measureText(label).width + 14);
+    const w = Math.max(20 * u, ectx.measureText(label).width + 12 * u);
     ectx.fillStyle = 'rgba(0,0,0,0.6)';
-    roundRectPath(ectx, x, 10, w, 24, 12);
+    roundRectPath(ectx, x, 8 * u, w, 20 * u, 10 * u);
     ectx.fill();
     ectx.fillStyle = '#fff';
     ectx.textAlign = 'center';
-    ectx.fillText(label, x + w / 2, 22);
+    ectx.fillText(label, x + w / 2, 18 * u);
   }
   if (!state.layout) {
     ectx.fillStyle = '#5d667a';
     ectx.textAlign = 'center';
-    ectx.font = 'italic 700 28px "Barlow Condensed", sans-serif';
-    ectx.fillText('ADD PHOTOS TO BUILD YOUR CAROUSEL', Math.min(editor.width, 900) / 2, PREVIEW_H / 2);
+    ectx.font = `italic 700 ${22 * u}px "Barlow Condensed", sans-serif`;
+    ectx.fillText('ADD PHOTOS TO BUILD YOUR CAROUSEL', Math.min(editor.width, 700 * u) / 2, editor.height / 2);
     return;
   }
   if (hoverCut) {
     const { node, r, pos } = hoverCut;
     ectx.fillStyle = '#ffc400';
-    if (node.dir === 'v') ectx.fillRect(pos * ps - 2, r.y * ps, 4, r.h * ps);
-    else ectx.fillRect(r.x * ps, pos * ps - 2, r.w * ps, 4);
+    if (node.dir === 'v') ectx.fillRect(pos * ps - 2 * u, r.y * ps, 4 * u, r.h * ps);
+    else ectx.fillRect(r.x * ps, pos * ps - 2 * u, r.w * ps, 4 * u);
   }
   if (state.selected >= 0) {
     const r = tileRects(d)[state.selected];
-    ectx.lineWidth = 4;
+    const lw = 3 * u;
+    ectx.lineWidth = lw;
     ectx.strokeStyle = '#ffc400';
-    ectx.strokeRect(r.x * ps + 2, r.y * ps + 2, r.w * ps - 4, r.h * ps - 4);
+    ectx.strokeRect(r.x * ps + lw / 2, r.y * ps + lw / 2, r.w * ps - lw, r.h * ps - lw);
   }
 }
 
@@ -799,12 +818,12 @@ editor.addEventListener('pointermove', (e) => {
 
 function endPointer(e, cancelled) {
   pointers.delete(e.pointerId);
-  if (pinch) { if (pointers.size < 2) pinch = null; return; }
+  if (pinch) { if (pointers.size < 2) { pinch = null; render(); } return; }
   if (!drag) return;
   const { hit, moved, cut } = drag;
   drag = null;
   if (cut) { hoverCut = null; render(); return; }
-  if (moved || cancelled) return;
+  if (moved || cancelled) { render(); return; } // redraw the phone preview skipped mid-drag
   if (hit < 0) state.selected = -1;
   else if (state.selected < 0) state.selected = hit;
   else if (state.selected === hit) state.selected = -1;
@@ -986,7 +1005,10 @@ document.addEventListener('drop', (e) => {
   addFiles(e.dataTransfer.files);
 });
 
-$('#phoneSlides').addEventListener('scroll', updateDots, { passive: true });
+$('#phoneSlides').addEventListener('scroll', () => {
+  updateDots();
+  if (currentPhoneSlide() !== phoneShown) render(); // sharpen the newly shown slide
+}, { passive: true });
 
 // ---------- export ----------
 
